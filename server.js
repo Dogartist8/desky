@@ -1,42 +1,39 @@
-const WebSocket = require('ws');
-const port = process.env.PORT || 8080;
-const wss = new WebSocket.Server({ port });
-
-// Map of roomId -> { host: ws, viewer: ws }
+// Relay server: run on any public host (put Caddy/nginx in front for HTTPS/WSS)
+// npm i ws && node server.js
+const http = require('http'), fs = require('fs'), path = require('path');
+const { WebSocketServer } = require('ws');
 const rooms = new Map();
-
-wss.on('connection', (ws) => {
-  let currentRoom = null;
-  let currentRole = null;
-
-  ws.on('message', (raw) => {
-    const msg = JSON.parse(raw);
-
-    if (msg.type === 'join') {
-      currentRoom = msg.room;
-      currentRole = msg.role; // 'host' or 'viewer'
-      if (!rooms.has(currentRoom)) rooms.set(currentRoom, {});
-      rooms.get(currentRoom)[currentRole] = ws;
-      console.log(`[${currentRoom}] ${currentRole} joined`);
-      return;
-    }
-
-    // Relay offer, answer, and ice-candidate to the opposite peer
-    const room = rooms.get(currentRoom);
-    if (!room) return;
-    const target = currentRole === 'host' ? room.viewer : room.host;
-    if (target && target.readyState === WebSocket.OPEN) {
-      target.send(JSON.stringify(msg));
-    }
-  });
-
-  ws.on('close', () => {
-    if (currentRoom && rooms.has(currentRoom)) {
-      const room = rooms.get(currentRoom);
-      if (room[currentRole] === ws) delete room[currentRole];
-      if (!room.host && !room.viewer) rooms.delete(currentRoom);
-    }
-  });
+const srv = http.createServer((q, r) => {
+  if (q.url.split('?')[0] === '/') {
+    r.writeHead(200, { 'Content-Type': 'text/html' });
+    fs.createReadStream(path.join(__dirname, 'viewer.html')).pipe(r);
+  } else { r.writeHead(404); r.end(); }
 });
-
-console.log(`Signaling server running on port ${port}`);
+const wss = new WebSocketServer({ server: srv, maxPayload: 16 << 20 });
+wss.on('connection', (ws, req) => {
+  const u = new URL(req.url, 'http://x');
+  const role = u.pathname.slice(1), code = u.searchParams.get('code') || '';
+  if (code.length < 8) return ws.close();
+  let room = rooms.get(code);
+  if (role === 'host') {
+    if (room && room.host) return ws.close();
+    room = room || { host: null, viewers: new Set() };
+    room.host = ws; rooms.set(code, room);
+    ws.on('message', (d, bin) => {
+      if (!bin) return;
+      const key = d[0] === 1;
+      for (const v of room.viewers) {
+        if (v.bufferedAmount > 2e6) v.needKey = true;   // slow viewer: drop until next keyframe
+        if (v.needKey && !key) continue;
+        v.needKey = false; v.send(d, { binary: true });
+      }
+    });
+    ws.on('close', () => { room.viewers.forEach(v => v.close()); rooms.delete(code); });
+  } else if (role === 'view') {
+    if (!room || !room.host) return ws.close(4004, 'no host');
+    ws.needKey = true; room.viewers.add(ws);
+    ws.on('message', (d, bin) => { if (!bin && room.host.readyState === 1) room.host.send(d.toString()); });
+    ws.on('close', () => room.viewers.delete(ws));
+  } else ws.close();
+});
+srv.listen(process.env.PORT || 8080, () => console.log('relay on', process.env.PORT || 8080));
